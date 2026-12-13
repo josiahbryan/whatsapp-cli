@@ -156,7 +156,7 @@ async function main(argv: string[]): Promise<void> {
 	const daemonCmd = program.command("daemon").description("daemon lifecycle");
 	daemonCmd
 		.command("start")
-		.option("--backfill <n>", "messages to pull per chat on first connect", "250")
+		.option("--backfill <n>", "messages to pull per chat on first connect", "25")
 		.option("--foreground", "do not detach", false)
 		.action(async (opts) => {
 			const { runStart } = await import("./commands/daemon.js");

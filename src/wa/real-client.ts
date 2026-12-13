@@ -65,7 +65,13 @@ export class RealWhatsAppClient implements WhatsAppClient {
 			this.emit("qr", qr);
 		});
 		this.client.on("authenticated", () => this.emit("authenticated"));
-		this.client.on("ready", () => this.emit("ready"));
+		this.client.on("ready", () => {
+			this.emit("ready");
+			// Probe the injected WhatsApp Web Store so a broken module graph
+			// (the usual cause of "metadata syncs but messages don't") is visible
+			// in the log instead of silently producing zero captures.
+			void this.logStoreShape();
+		});
 		this.client.on("disconnected", (reason: string) => this.emit("disconnected", reason));
 
 		// Diagnostic events (pair-flake investigation).
@@ -85,11 +91,11 @@ export class RealWhatsAppClient implements WhatsAppClient {
 			this.diag?.("wa auth_failure", { message: String(message ?? "") });
 		});
 
-		this.client.on("message", async (m) => {
-			this.emit("message", await this.toMessageEvent(m, false));
+		this.client.on("message", (m) => {
+			void this.handleIncoming(m, false);
 		});
-		this.client.on("message_create", async (m) => {
-			if (m.fromMe) this.emit("message", await this.toMessageEvent(m, true));
+		this.client.on("message_create", (m) => {
+			if ((m as unknown as { fromMe?: boolean }).fromMe) void this.handleIncoming(m, true);
 		});
 		this.client.on("message_reaction", (r) => {
 			const rr = r as unknown as {
@@ -128,6 +134,81 @@ export class RealWhatsAppClient implements WhatsAppClient {
 		});
 	}
 
+	// Handle an incoming whatsapp-web.js message event. Logs every receipt (so the
+	// log proves whether the message event is firing at all) and logs — never
+	// swallows — any error building the event.
+	private async handleIncoming(m: unknown, fromMe: boolean): Promise<void> {
+		try {
+			const ev = await this.toMessageEvent(m, fromMe);
+			this.diag?.("wa message received", {
+				wa_id: ev.wa_id,
+				chat_id: ev.chat_id,
+				type: ev.type,
+				from_me: ev.from_me,
+				has_body: ev.body != null,
+				has_attachment: ev.attachment != null,
+			});
+			this.emit("message", ev);
+		} catch (err) {
+			this.diag?.("wa message handler error", {
+				from_me: fromMe,
+				error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+			});
+		}
+	}
+
+	// Report the shape of the injected WhatsApp Web Store after `ready`. A broken
+	// module graph (WhatsApp Web lazy-loading / renaming internal modules) shows up
+	// here as has_Msg/has_ConversationMsgs=false while has_Chat stays true — exactly
+	// the "metadata syncs, messages don't" failure.
+	async logStoreShape(): Promise<void> {
+		try {
+			const page = (
+				this.client as unknown as {
+					pupPage?: { evaluate: (fn: () => unknown) => Promise<unknown> };
+				}
+			).pupPage;
+			if (!page) {
+				this.diag?.("wa store shape", { pup_page: false });
+				return;
+			}
+			const shape = (await page.evaluate(() => {
+				const w = globalThis as unknown as {
+					Store?: Record<string, unknown>;
+					WWebJS?: { getChat?: unknown; getMessageModel?: unknown };
+					require?: (name: string) => unknown;
+				};
+				// whatsapp-web.js >= 1.34 no longer builds a `window.Store` global; it
+				// resolves WhatsApp Web's own modules via `window.require('WAWeb...')`.
+				// Report BOTH so the log is meaningful whichever era the lib is in.
+				const canRequire = (name: string): boolean => {
+					try {
+						return Boolean(w.require?.(name));
+					} catch {
+						return false;
+					}
+				};
+				const s = w.Store;
+				return {
+					// legacy (pre-1.34) signal
+					has_legacy_store: Boolean(s),
+					legacy_store_keys: s ? Object.keys(s).length : 0,
+					// current (1.34+) signals — these are what live capture depends on
+					has_WWebJS: Boolean(w.WWebJS),
+					has_WWebJS_getChat: Boolean(w.WWebJS?.getChat),
+					has_require: typeof w.require === "function",
+					has_MsgModule: canRequire("WAWebMsgCollection") || canRequire("WAWebMsgStore"),
+					has_ChatLoadMessages: canRequire("WAWebChatLoadMessages"),
+				};
+			})) as Record<string, string | number | boolean>;
+			this.diag?.("wa store shape", shape);
+		} catch (err) {
+			this.diag?.("wa store shape probe failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
+
 	private async toMessageEvent(m: unknown, fromMe: boolean): Promise<WaMessageEvent> {
 		const mm = m as {
 			id: { _serialized: string };
@@ -152,7 +233,10 @@ export class RealWhatsAppClient implements WhatsAppClient {
 			try {
 				const q = await mm.getQuotedMessage();
 				quotedWaId = q.id._serialized;
-			} catch {
+			} catch (err) {
+				this.diag?.("wa quoted message fetch failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
 				quotedWaId = null;
 			}
 		}
@@ -167,7 +251,10 @@ export class RealWhatsAppClient implements WhatsAppClient {
 						data: Buffer.from(media.data, "base64"),
 					};
 				}
-			} catch {
+			} catch (err) {
+				this.diag?.("wa media download failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
 				attachment = null;
 			}
 		}
@@ -235,126 +322,87 @@ export class RealWhatsAppClient implements WhatsAppClient {
 			kind: c.isGroup ? "group" : "dm",
 			name: c.name ?? null,
 			updated_at: typeof c.timestamp === "number" ? c.timestamp * 1000 : Date.now(),
-			fetchMessages: (limit: number) => this.fetchMessagesViaStore(chatId, limit),
+			fetchMessages: (limit: number) => this.fetchMessagesNative(chat, limit),
 		};
 	}
 
-	private async fetchMessagesViaStore(chatId: string, limit: number): Promise<WaMessageEvent[]> {
-		const page = (
-			this.client as unknown as {
-				pupPage?: {
-					evaluate: (
-						fn: (id: string, lim: number) => unknown,
-						id: string,
-						lim: number,
-					) => Promise<unknown>;
-				};
-			}
-		).pupPage;
-		if (!page) return [];
-		interface StoreMsgSnapshot {
-			wa_id: string;
-			chat_id: string;
-			from_id: string;
-			from_name: string | null;
-			from_me: boolean;
-			timestamp: number;
-			type: string;
-			body: string | null;
-			quoted_wa_id: string | null;
-			has_media: boolean;
-			mimetype: string | null;
-			filename: string | null;
+	// Backfill / history reader. whatsapp-web.js >= 1.34 dropped the `window.Store`
+	// global this used to reach into directly; it now exposes `Chat.fetchMessages()`,
+	// which internally uses WhatsApp Web's current module graph
+	// (`window.WWebJS.getChat` + `window.require('WAWebChatLoadMessages')`). We call
+	// that and map the returned Message objects WITHOUT downloading media (bulk
+	// backfill must stay cheap — media is fetched on demand by the `download` command).
+	private async fetchMessagesNative(chat: unknown, limit: number): Promise<WaMessageEvent[]> {
+		const c = chat as {
+			id?: { _serialized?: string };
+			fetchMessages?: (opts: { limit: number }) => Promise<unknown[]>;
+		};
+		const chatId = c.id?._serialized ?? "";
+		if (typeof c.fetchMessages !== "function") {
+			this.diag?.("wa fetchMessages empty", { chat_id: chatId, reason: "no_fetchMessages_api" });
+			return [];
 		}
-		const snaps = (await page.evaluate(
-			async (id: string, lim: number) => {
-				const w = globalThis as unknown as {
-					Store?: {
-						WidFactory?: { createWid: (s: string) => unknown };
-						Chat?: { get: (wid: unknown) => unknown };
-						ConversationMsgs?: {
-							loadEarlierMsgs: (chat: unknown, msgs: unknown) => Promise<unknown[]>;
-						};
-					};
-				};
-				const store = w.Store;
-				if (!store?.WidFactory || !store.Chat) return [];
-				const wid = store.WidFactory.createWid(id);
-				type M = {
-					id?: { _serialized?: string; fromMe?: boolean; remote?: { _serialized?: string } };
-					from?: { _serialized?: string };
-					to?: { _serialized?: string };
-					author?: { _serialized?: string };
-					t?: number;
-					type?: string;
-					body?: string;
-					caption?: string;
-					quotedStanzaID?: string;
-					quotedMsg?: { id?: { _serialized?: string } };
-					mediaObject?: unknown;
-					mimetype?: string;
-					filename?: string;
-					isNotification?: boolean;
-					notifyName?: string;
-				};
-				const chat = store.Chat.get(wid) as {
-					id?: { _serialized?: string };
-					msgs?: { getModelsArray: () => M[] };
-				} | null;
-				const chatIdSer = chat?.id?._serialized ?? id;
-				if (!chat?.msgs) return [];
-				const filter = (m: M) => !m.isNotification;
-				let msgs = chat.msgs.getModelsArray().filter(filter);
-				if (lim > 0 && store.ConversationMsgs) {
-					while (msgs.length < lim) {
-						const more = (await store.ConversationMsgs.loadEarlierMsgs(chat, chat.msgs).catch(
-							() => [],
-						)) as M[];
-						if (!more || more.length === 0) break;
-						msgs = [...more.filter(filter), ...msgs];
-					}
-				}
-				msgs = msgs.slice(-Math.max(1, lim));
-				const snap = (m: M) => {
-					const fromMe = Boolean(m.id?.fromMe);
-					const fromId = fromMe
-						? (m.from?._serialized ?? "")
-						: (m.author?._serialized ?? m.from?._serialized ?? "");
-					return {
-						wa_id: m.id?._serialized ?? "",
-						chat_id: chatIdSer,
-						from_id: fromId,
-						from_name: m.notifyName ?? null,
-						from_me: fromMe,
-						timestamp: (m.t ?? 0) * 1000,
-						type: m.type ?? "chat",
-						body: m.body ?? m.caption ?? null,
-						quoted_wa_id: m.quotedStanzaID ?? m.quotedMsg?.id?._serialized ?? null,
-						has_media: Boolean(m.mediaObject),
-						mimetype: m.mimetype ?? null,
-						filename: m.filename ?? null,
-					};
-				};
-				return msgs.map(snap);
-			},
-			chatId,
-			limit,
-		)) as StoreMsgSnapshot[];
-		return snaps.map((s) => ({
-			wa_id: s.wa_id,
-			chat_id: s.chat_id,
-			from_id: s.from_id,
-			from_name: s.from_name,
-			from_me: s.from_me,
-			timestamp: s.timestamp,
-			type: this.normalizeType(s.type),
-			body: s.body,
-			quoted_wa_id: s.quoted_wa_id,
+		let msgs: unknown[];
+		try {
+			msgs = await c.fetchMessages({ limit: Math.max(1, limit) });
+		} catch (err) {
+			this.diag?.("wa fetchMessages failed", {
+				chat_id: chatId,
+				error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+			});
+			return [];
+		}
+		if (msgs.length === 0) {
+			this.diag?.("wa fetchMessages empty", { chat_id: chatId, reason: "no_messages", loaded: 0 });
+		}
+		return msgs.map((m) => {
+			const ev = this.libMessageToEvent(m);
+			// Every message returned here belongs to the chat we fetched, which is
+			// already seeded in `chats`. Force chat_id to it so an @lid-addressed
+			// from/to can never derive a chat_id that violates the chat_id FK.
+			ev.chat_id = chatId;
+			return ev;
+		});
+	}
+
+	// Map a whatsapp-web.js Message instance to our event shape synchronously (no
+	// media download, no quoted-message round-trip) — for bulk backfill/history.
+	private libMessageToEvent(m: unknown): WaMessageEvent {
+		const mm = m as {
+			id: { _serialized: string; fromMe?: boolean };
+			from?: string;
+			to?: string;
+			author?: string;
+			fromMe?: boolean;
+			timestamp?: number;
+			type?: string;
+			body?: string;
+			hasMedia?: boolean;
+			_data?: {
+				notifyName?: string;
+				quotedStanzaID?: string;
+				mimetype?: string;
+				filename?: string;
+			};
+		};
+		const fromMe = Boolean(mm.fromMe ?? mm.id.fromMe);
+		const chatId = fromMe ? (mm.to ?? "") : (mm.from ?? "");
+		const mime = mm._data?.mimetype ?? null;
+		return {
+			wa_id: mm.id._serialized,
+			chat_id: chatId,
+			from_id: fromMe ? (mm.from ?? "") : (mm.author ?? mm.from ?? ""),
+			from_name: mm._data?.notifyName ?? null,
+			from_me: fromMe,
+			timestamp: (mm.timestamp ?? 0) * 1000,
+			type: this.normalizeType(mm.type ?? "chat"),
+			body: mm.body ?? null,
+			quoted_wa_id: mm._data?.quotedStanzaID ?? null,
 			attachment:
-				s.has_media && s.mimetype
-					? { mimetype: s.mimetype, filename: s.filename, data: Buffer.alloc(0) }
+				mm.hasMedia && mime
+					? { mimetype: mime, filename: mm._data?.filename ?? null, data: Buffer.alloc(0) }
 					: null,
-		}));
+		};
 	}
 
 	async getChatById(chat_id: string): Promise<ChatHandle> {
@@ -364,6 +412,7 @@ export class RealWhatsAppClient implements WhatsAppClient {
 
 	async listChats(): Promise<ChatHandle[]> {
 		const chats = await this.client.getChats();
+		this.diag?.("listChats resolved", { count: chats.length });
 		return chats.map((c) => this.toHandle(c));
 	}
 
@@ -440,6 +489,47 @@ export class RealWhatsAppClient implements WhatsAppClient {
 			message_wa_id,
 			emoji,
 		);
+	}
+
+	// Liveness probe for the watchdog. Throws if the page is unresponsive (Chrome
+	// died / reloaded) or if the injected Store message bindings have detached —
+	// the "status=ready but capturing nothing" condition.
+	async healthCheck(): Promise<void> {
+		const page = (
+			this.client as unknown as {
+				pupPage?: { evaluate: (fn: () => unknown) => Promise<unknown> };
+			}
+		).pupPage;
+		if (!page) throw new Error("healthCheck: no pupPage");
+		// A responsive page with whatsapp-web.js's helpers injected is healthy.
+		// whatsapp-web.js >= 1.34 exposes `window.WWebJS.getChat` (and dropped the
+		// legacy `window.Store` global), so probe the current signal first and fall
+		// back to the legacy one. (The page.evaluate itself rejecting = dead page.)
+		const ok = (await page.evaluate(() => {
+			const w = globalThis as unknown as {
+				WWebJS?: { getChat?: unknown };
+				Store?: { Msg?: unknown; Chat?: unknown };
+			};
+			if (w.WWebJS?.getChat) return true;
+			return Boolean(w.Store?.Msg && w.Store.Chat);
+		})) as boolean;
+		if (!ok) throw new Error("healthCheck: WWebJS/Store bindings missing");
+	}
+
+	// Tear down and relaunch the browser against the SAME session dir (pairing is
+	// preserved by LocalAuth), re-injecting the Store and re-firing `ready` so the
+	// message hooks re-attach. Used by the watchdog to recover a detached page.
+	async reinitialize(): Promise<void> {
+		this.diag?.("wa reinitialize begin");
+		try {
+			await this.client.destroy();
+		} catch (err) {
+			this.diag?.("wa reinitialize destroy failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+		await this.client.initialize();
+		this.diag?.("wa reinitialize complete");
 	}
 
 	async destroy(): Promise<void> {

@@ -27,6 +27,7 @@ import { backfillChats } from "./backfill.js";
 import { DaemonServer } from "./server.js";
 import type { DaemonState } from "./state.js";
 import { StateMachine } from "./state.js";
+import { Watchdog } from "./watchdog.js";
 
 export interface DaemonOptions {
 	paths: AccountPaths;
@@ -43,6 +44,7 @@ export class Daemon {
 	private pidFd: number | null = null;
 	private ownsPidFile = false;
 	private readonly logger: FileLogger;
+	private watchdog: Watchdog | null = null;
 
 	constructor(private readonly opts: DaemonOptions) {
 		this.server = new DaemonServer(opts.paths.socket);
@@ -76,9 +78,49 @@ export class Daemon {
 				this.logger,
 			);
 		}
+
+		this.startWatchdog();
+	}
+
+	// Monitor the live client; if the Chrome page dies or the injected Store hooks
+	// detach (the "ready but capturing nothing" failure, common after an OOM-kill /
+	// SPA reload on a loaded host), relaunch + re-inject instead of sitting silently
+	// in `ready`. Only runs when the client exposes a health probe (the real client).
+	private startWatchdog(): void {
+		const client = this.opts.client;
+		if (typeof client.healthCheck !== "function") return;
+		this.watchdog = new Watchdog({
+			intervalMs: 60_000,
+			timeoutMs: 30_000,
+			failuresBeforeRecover: 3,
+			check: async () => {
+				await client.healthCheck?.();
+			},
+			recover: async () => {
+				this.logger.info("watchdog recovering", { reason: "client unhealthy 3x" });
+				if (typeof client.reinitialize !== "function") {
+					this.logger.info("watchdog recovery skipped", { reason: "no reinitialize" });
+					return;
+				}
+				try {
+					await client.reinitialize();
+					this.logger.info("watchdog recovery complete");
+				} catch (err) {
+					this.logger.info("watchdog recovery failed", {
+						error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+					});
+				}
+			},
+		});
+		this.watchdog.start();
+		this.logger.info("watchdog started", { interval_ms: 60_000, failures_before_recover: 3 });
 	}
 
 	async stop(): Promise<void> {
+		if (this.watchdog) {
+			this.watchdog.stop();
+			this.watchdog = null;
+		}
 		try {
 			await this.opts.client.destroy();
 		} catch {
@@ -234,33 +276,55 @@ export class Daemon {
 					});
 				}
 			}
-			db.transaction(() => {
-				upsertChat(db, {
-					id: m.chat_id,
-					kind: chatKindFromId(m.chat_id),
-					name: null,
-					phone: chatPhoneFromId(m.chat_id),
-					updated_at: m.timestamp,
-				});
-				const rowid = insertMessage(db, {
+			try {
+				db.transaction(() => {
+					upsertChat(db, {
+						id: m.chat_id,
+						kind: chatKindFromId(m.chat_id),
+						name: null,
+						phone: chatPhoneFromId(m.chat_id),
+						updated_at: m.timestamp,
+					});
+					const rowid = insertMessage(db, {
+						wa_id: m.wa_id,
+						chat_id: m.chat_id,
+						from_id: m.from_id,
+						from_name: m.from_name,
+						from_me: m.from_me ? 1 : 0,
+						timestamp: m.timestamp,
+						type: m.type,
+						body: m.body,
+						quoted_wa_id: m.quoted_wa_id,
+						attachment_path: attachmentPath,
+						attachment_mime: m.attachment?.mimetype ?? null,
+						attachment_filename: m.attachment?.filename ?? null,
+					});
+					bumpChatUpdatedAt(db, m.chat_id, m.timestamp);
+					if (rowid !== null) {
+						this.logger.info("message captured", {
+							wa_id: m.wa_id,
+							chat_id: m.chat_id,
+							type: m.type,
+							from_me: m.from_me,
+							rowid,
+						});
+						this.server.broadcast({ event: "message", data: { ...m, rowid } });
+					} else {
+						this.logger.info("message duplicate ignored", {
+							wa_id: m.wa_id,
+							chat_id: m.chat_id,
+						});
+					}
+				})();
+			} catch (err) {
+				// Never swallow a capture failure — log it loudly so a schema/insert
+				// problem is visible instead of surfacing as an unhandled rejection.
+				this.logger.info("message insert failed", {
 					wa_id: m.wa_id,
 					chat_id: m.chat_id,
-					from_id: m.from_id,
-					from_name: m.from_name,
-					from_me: m.from_me ? 1 : 0,
-					timestamp: m.timestamp,
-					type: m.type,
-					body: m.body,
-					quoted_wa_id: m.quoted_wa_id,
-					attachment_path: attachmentPath,
-					attachment_mime: m.attachment?.mimetype ?? null,
-					attachment_filename: m.attachment?.filename ?? null,
+					error: err instanceof Error ? (err.stack ?? err.message) : String(err),
 				});
-				bumpChatUpdatedAt(db, m.chat_id, m.timestamp);
-				if (rowid !== null) {
-					this.server.broadcast({ event: "message", data: { ...m, rowid } });
-				}
-			})();
+			}
 		});
 
 		client.on("reaction", (r) => {
