@@ -62,30 +62,41 @@ export async function backfillChats(
 			});
 			continue;
 		}
-		db.transaction(() => {
-			for (const m of messages) {
-				const inserted = insertMessage(db, {
-					wa_id: m.wa_id,
-					chat_id: m.chat_id,
-					from_id: m.from_id,
-					from_name: m.from_name,
-					from_me: m.from_me ? 1 : 0,
-					timestamp: m.timestamp,
-					type: m.type,
-					body: m.body,
-					quoted_wa_id: m.quoted_wa_id,
-					attachment_path: null,
-					attachment_mime: m.attachment?.mimetype ?? null,
-					attachment_filename: m.attachment?.filename ?? null,
-				});
-				if (inserted !== null) {
-					report.inserted += 1;
-					bumpChatUpdatedAt(db, m.chat_id, m.timestamp);
-				} else {
-					report.skipped += 1;
+		// Per-chat transaction, wrapped: a bad row (e.g. an FK violation) must
+		// degrade this one chat's backfill, never crash the daemon on startup.
+		try {
+			db.transaction(() => {
+				for (const m of messages) {
+					const inserted = insertMessage(db, {
+						wa_id: m.wa_id,
+						chat_id: m.chat_id,
+						from_id: m.from_id,
+						from_name: m.from_name,
+						from_me: m.from_me ? 1 : 0,
+						timestamp: m.timestamp,
+						type: m.type,
+						body: m.body,
+						quoted_wa_id: m.quoted_wa_id,
+						attachment_path: null,
+						attachment_mime: m.attachment?.mimetype ?? null,
+						attachment_filename: m.attachment?.filename ?? null,
+					});
+					if (inserted !== null) {
+						report.inserted += 1;
+						bumpChatUpdatedAt(db, m.chat_id, m.timestamp);
+					} else {
+						report.skipped += 1;
+					}
 				}
-			}
-		})();
+			})();
+		} catch (err) {
+			report.failed += 1;
+			logger?.warn("backfill insert failed", {
+				chat_id: h.id,
+				count: messages.length,
+				error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+			});
+		}
 	}
 	logger?.info("backfill complete", {
 		chats: report.chats,

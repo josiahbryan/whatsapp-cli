@@ -42,7 +42,7 @@ export async function runStart(args: Record<string, unknown>, flags: GlobalFlags
 					sessionDir: paths.sessionDir,
 					filesDir: paths.filesDir,
 				});
-	const backfill = args.backfill ? Number.parseInt(String(args.backfill), 10) : 250;
+	const backfill = args.backfill ? Number.parseInt(String(args.backfill), 10) : 25;
 	const daemon = new Daemon({
 		paths,
 		client,

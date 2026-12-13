@@ -45,5 +45,9 @@ export interface WhatsAppClient {
 	sendMedia(chat_id: string, opts: SendMediaOpts): Promise<SendResult>;
 	sendReaction(message_wa_id: string, emoji: string): Promise<void>;
 	downloadMediaFor(message_wa_id: string): Promise<DownloadedMedia | null>;
+	/** Watchdog liveness probe: rejects if the page/Store hooks are dead. */
+	healthCheck?(): Promise<void>;
+	/** Watchdog recovery: relaunch + re-inject, preserving the paired session. */
+	reinitialize?(): Promise<void>;
 	destroy(): Promise<void>;
 }
