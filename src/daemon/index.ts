@@ -51,7 +51,12 @@ export class Daemon {
 		this.logger = new FileLogger({ path: opts.paths.logFile, maxBytes: 10 * 1024 * 1024 });
 		this.sm.onTransition((s) => this.logger.info("state", { state: s }));
 		this.sm.onTransition((s) => this.onStateTransition(s));
+		this.sm.onTransition((s) => {
+			if (s === "ready" && this.startedOnce && !this.watchdog) this.startWatchdog();
+		});
 	}
+
+	private startedOnce = false;
 
 	async start(): Promise<void> {
 		mkdirSync(this.opts.paths.accountDir, { recursive: true });
@@ -67,8 +72,20 @@ export class Daemon {
 
 		await this.server.start();
 		const ready = this.awaitReady();
-		await this.opts.client.initialize();
+		try {
+			await this.opts.client.initialize();
+		} catch (err) {
+			this.logger.error("startup failed: client initialize threw", {
+				state: this.sm.current,
+				error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+			});
+			throw err;
+		}
+		this.logger.info("client initialized; waiting for ready", { state: this.sm.current });
 		await ready;
+
+		// A LOGOUT recovery can re-enter this startup path's events (qr → authenticating →
+		// ready). Restart the watchdog on any later return to ready.
 
 		if (this.db) {
 			await backfillChats(
@@ -80,6 +97,7 @@ export class Daemon {
 		}
 
 		this.startWatchdog();
+		this.startedOnce = true;
 	}
 
 	// Monitor the live client; if the Chrome page dies or the injected Store hooks
@@ -140,6 +158,32 @@ export class Daemon {
 				// already in a terminal state
 			}
 		}
+	}
+
+	// WhatsApp logged this device out (phone unlinked it, phone migrated, or server expiry).
+	// The profile has already been renamed to session.logged-out-<ts> (PreservingLocalAuth).
+	// Relaunch Chrome on a fresh, empty profile so the login page and QR come up, and the
+	// daemon sits in qr_required instead of crash-looping on a half-torn-down page.
+	private recoverFromLogout(): void {
+		const client = this.opts.client;
+		if (this.watchdog) {
+			this.watchdog.stop();
+			this.watchdog = null;
+			this.logger.info("watchdog stopped", { reason: "logout" });
+		}
+		if (typeof client.reinitialize !== "function") return;
+		this.logger.warn("logout recovery: relaunching browser on a fresh profile in 5s");
+		setTimeout(() => {
+			client
+				.reinitialize?.()
+				.then(() => this.logger.info("logout recovery: relaunched", { state: this.sm.current }))
+				.catch((err) => {
+					this.logger.error("logout recovery failed; exiting for systemd restart", {
+						error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+					});
+					process.exit(1);
+				});
+		}, 5000);
 	}
 
 	private awaitReady(): Promise<void> {
@@ -231,20 +275,35 @@ export class Daemon {
 		client.setDiagnosticLogger?.((msg, fields) => this.logger.info(msg, fields));
 
 		client.on("qr", (qrData) => {
+			this.logger.info("qr received", { qr: qrData, state: this.sm.current });
 			void qrcode
 				.toBuffer(qrData, { type: "png" })
 				.then((png) => {
 					writeFileSync(this.opts.paths.qrPng, png);
+					this.logger.info("qr.png written", {
+						path: this.opts.paths.qrPng,
+						bytes: png.byteLength,
+					});
 				})
-				.catch(() => {
-					// best-effort; qr.png write failure shouldn't block transition
+				.catch((err) => {
+					this.logger.error("qr.png write failed", {
+						path: this.opts.paths.qrPng,
+						error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+					});
 				})
 				.finally(() => {
-					if (this.sm.current === "starting") this.sm.transition("qr_required");
+					const s = this.sm.current;
+					if (s === "starting" || s === "disconnected" || s === "authenticating") {
+						this.sm.transition("qr_required");
+					}
 				});
 		});
 		client.on("authenticated", () => {
-			if (this.sm.current === "starting" || this.sm.current === "qr_required") {
+			if (
+				this.sm.current === "starting" ||
+				this.sm.current === "qr_required" ||
+				this.sm.current === "disconnected"
+			) {
 				this.sm.transition("authenticating");
 			}
 		});
@@ -252,8 +311,10 @@ export class Daemon {
 			if (existsSync(this.opts.paths.qrPng)) unlinkSync(this.opts.paths.qrPng);
 			if (this.sm.current === "authenticating") this.sm.transition("ready");
 		});
-		client.on("disconnected", () => {
+		client.on("disconnected", (reason) => {
+			this.logger.warn("client disconnected", { reason: String(reason), state: this.sm.current });
 			if (this.sm.current === "ready") this.sm.transition("disconnected");
+			if (String(reason) === "LOGOUT") this.recoverFromLogout();
 		});
 
 		client.on("message", (m) => {
