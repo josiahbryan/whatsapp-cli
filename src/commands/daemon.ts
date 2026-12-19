@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { Daemon } from "../daemon/index.js";
 import { IpcClient } from "../ipc/client.js";
 import { selfSpawnArgs } from "../util/bun-spawn.js";
@@ -53,9 +53,34 @@ export async function runStart(args: Record<string, unknown>, flags: GlobalFlags
 		process.stderr.write(`received ${sig}, exiting\n`);
 		process.exit(0);
 	};
+	// whatsapp-web.js runs async work from page event handlers (e.g. its framenavigated
+	// re-inject after a logout) without catching it. Under Bun an unhandled rejection kills
+	// the process, which is how a logout became a crash on 2026-12-18. Log it in full and keep
+	// running; the client's page monitor and the watchdog handle recovery.
+	const logFatal = (kind: string, err: unknown): void => {
+		const text = err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err);
+		const line = `[${new Date().toISOString()}] [error] ${kind} error=${JSON.stringify(text)}\n`;
+		try {
+			appendFileSync(paths.logFile, line);
+		} catch {
+			// fall through to stderr
+		}
+		process.stderr.write(line);
+	};
+	process.on("unhandledRejection", (reason) => logFatal("unhandledRejection (continuing)", reason));
+	process.on("uncaughtException", (err) => {
+		logFatal("uncaughtException (exiting)", err);
+		process.exit(1);
+	});
 	process.on("SIGTERM", () => void shutdown("SIGTERM"));
 	process.on("SIGINT", () => void shutdown("SIGINT"));
-	await daemon.start();
+	try {
+		await daemon.start();
+	} catch (err) {
+		logFatal("daemon start failed (exiting 1)", err);
+		await daemon.stop().catch(() => {});
+		process.exit(1);
+	}
 	await new Promise(() => {
 		// run forever; signals drive shutdown
 	});

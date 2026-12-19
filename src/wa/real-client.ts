@@ -1,4 +1,5 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Client, LocalAuth, MessageMedia } from "whatsapp-web.js";
 import type {
 	ChatHandle,
@@ -22,16 +23,70 @@ export interface RealOpts {
 	filesDir: string;
 }
 
+const errText = (err: unknown): string =>
+	err instanceof Error ? (err.stack ?? `${err.name}: ${err.message}`) : String(err);
+
+/**
+ * LocalAuth, except that a WhatsApp LOGOUT renames the Chrome profile to
+ * `session.logged-out-<timestamp>` and does NOT rm -rf it. Upstream LocalAuth deletes the
+ * whole profile on logout and logs nothing. On 2026-12-18 that wiped a paired profile and
+ * left no evidence of what had happened.
+ */
+export class PreservingLocalAuth extends LocalAuth {
+	constructor(
+		opts: { dataPath: string },
+		private readonly onEvent: (msg: string, fields: Record<string, string>) => void,
+	) {
+		super(opts);
+	}
+
+	// Upstream types declare `logout` as a property, so override it as one.
+	override logout = async (): Promise<void> => {
+		const dir = (this as unknown as { userDataDir?: string }).userDataDir;
+		if (!dir || !existsSync(dir)) {
+			this.onEvent("wa logout: no profile dir to preserve", { user_data_dir: String(dir) });
+			return;
+		}
+		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+		const target = join(dirname(dir), `session.logged-out-${stamp}`);
+		renameSync(dir, target);
+		this.onEvent("wa logout: profile preserved (renamed, not deleted)", {
+			from: dir,
+			to: target,
+		});
+	};
+}
+
+/** What the page looks like right now — logged on every startup failure / login-page tick. */
+export interface PageSnapshot {
+	url: string;
+	title: string;
+	is_login_page: boolean;
+	qr_ref: string;
+	debug_version: string;
+	socket_state: string;
+	wwebjs_injected: boolean;
+	body_text: string;
+}
+
 export class RealWhatsAppClient implements WhatsAppClient {
 	private readonly client: Client;
 	private listeners: { [K in keyof WaEventMap]?: Array<WaEventMap[K]> } = {};
 	private diag: DiagnosticLogger | null = null;
+	private monitorTimer: ReturnType<typeof setInterval> | null = null;
+	private hookedPages = new WeakSet<object>();
+	private lastQrRef = "";
+	private wasOnLoginPage = false;
+	private authenticated = false;
+	private loginLeftTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(private readonly opts: RealOpts) {
 		mkdirSync(opts.sessionDir, { recursive: true });
 		mkdirSync(opts.filesDir, { recursive: true });
 		this.client = new Client({
-			authStrategy: new LocalAuth({ dataPath: opts.sessionDir }),
+			authStrategy: new PreservingLocalAuth({ dataPath: opts.sessionDir }, (msg, fields) =>
+				this.diag?.(msg, fields),
+			),
 			puppeteer: {
 				headless: true,
 				args: ["--no-sandbox", "--disable-setuid-sandbox"],
@@ -64,15 +119,24 @@ export class RealWhatsAppClient implements WhatsAppClient {
 		this.client.on("qr", (qr: string) => {
 			this.emit("qr", qr);
 		});
-		this.client.on("authenticated", () => this.emit("authenticated"));
+		this.client.on("authenticated", () => {
+			this.authenticated = true;
+			this.diag?.("wa authenticated");
+			this.emit("authenticated");
+		});
 		this.client.on("ready", () => {
+			this.diag?.("wa ready");
 			this.emit("ready");
 			// Probe the injected WhatsApp Web Store so a broken module graph
 			// (the usual cause of "metadata syncs but messages don't") is visible
 			// in the log instead of silently producing zero captures.
 			void this.logStoreShape();
 		});
-		this.client.on("disconnected", (reason: string) => this.emit("disconnected", reason));
+		this.client.on("disconnected", (reason: string) => {
+			this.authenticated = false;
+			this.diag?.("wa disconnected", { reason: String(reason) });
+			this.emit("disconnected", String(reason));
+		});
 
 		// Diagnostic events (pair-flake investigation).
 		const c = this.client as unknown as {
@@ -305,8 +369,185 @@ export class RealWhatsAppClient implements WhatsAppClient {
 		};
 	}
 
+	// whatsapp-web.js 1.34.8 cannot handle WhatsApp Web's current logged-out page
+	// (https://web.whatsapp.com/login/). That page never loads `WAWebSocketModel`, so the
+	// library's inject() waits for a Socket.state that never comes, never emits `qr`, and
+	// initialize() rejects with a bare "Waiting failed: 30000ms exceeded". (This was the
+	// crash-loop from 2026-12-18 to 2026-12-19.) The page itself does render a working QR,
+	// and the QR string is on the canvas wrapper's `data-ref`. So: a page monitor runs for
+	// the client's whole lifetime. It hooks page diagnostics, emits `qr` from the login page
+	// (rotating with WhatsApp), and an initialize() failure while sitting on the login page
+	// is logged in full and tolerated. The daemon stays up in qr_required and does not die.
 	async initialize(): Promise<void> {
-		await this.client.initialize();
+		this.startMonitor();
+		this.diag?.("wa initialize begin");
+		// Hook page diagnostics as soon as the library creates the page (before goto), so
+		// no console output from the initial load is missed.
+		const early = setInterval(() => {
+			const page = this.currentPage();
+			if (page) {
+				this.hookPage(page);
+				clearInterval(early);
+			}
+		}, 50);
+		try {
+			await this.client.initialize();
+			clearInterval(early);
+			this.diag?.("wa initialize resolved");
+		} catch (err) {
+			clearInterval(early);
+			const snap = await this.snapshot();
+			this.diag?.("wa initialize failed", { error: errText(err), ...snapFields(snap) });
+			if (snap?.is_login_page) {
+				this.diag?.("wa on login page: waiting for QR scan (initialize failure tolerated)", {
+					url: snap.url,
+				});
+				await this.tick();
+				return;
+			}
+			throw err;
+		}
+	}
+
+	private startMonitor(): void {
+		if (this.monitorTimer) return;
+		this.monitorTimer = setInterval(() => void this.tick(), 2000);
+	}
+
+	private stopMonitor(): void {
+		if (this.monitorTimer) clearInterval(this.monitorTimer);
+		this.monitorTimer = null;
+		if (this.loginLeftTimer) clearTimeout(this.loginLeftTimer);
+		this.loginLeftTimer = null;
+	}
+
+	private currentPage(): PupPage | null {
+		return (this.client as unknown as { pupPage?: PupPage | null }).pupPage ?? null;
+	}
+
+	// Attach full page diagnostics (console, page errors, navigations, failed requests)
+	// once per page object. Everything is logged verbatim — no filtering or trimming.
+	private hookPage(page: PupPage): void {
+		if (this.hookedPages.has(page)) return;
+		this.hookedPages.add(page);
+		this.diag?.("wa page hooked");
+		page.on("console", (m: unknown) => {
+			const mm = m as { type(): string; text(): string };
+			this.diag?.("wa page console", { type: mm.type(), text: mm.text() });
+		});
+		page.on("pageerror", (e: unknown) => this.diag?.("wa page error", { error: errText(e) }));
+		page.on("framenavigated", (f: unknown) => {
+			const ff = f as { parentFrame(): unknown; url(): string };
+			if (ff.parentFrame() === null) this.diag?.("wa page navigated", { url: ff.url() });
+		});
+		page.on("requestfailed", (r: unknown) => {
+			const rr = r as { url(): string; method(): string; failure(): { errorText?: string } | null };
+			this.diag?.("wa page request failed", {
+				url: rr.url(),
+				method: rr.method(),
+				error: rr.failure()?.errorText ?? "",
+			});
+		});
+		page.on("close", () => this.diag?.("wa page closed"));
+		page.on("error", (e: unknown) => this.diag?.("wa page crashed", { error: errText(e) }));
+	}
+
+	async snapshot(): Promise<PageSnapshot | null> {
+		const page = this.currentPage();
+		if (!page) return null;
+		try {
+			return (await page.evaluate(() => {
+				type El = { getAttribute(n: string): string | null; closest(sel: string): El | null };
+				const w = globalThis as unknown as {
+					require?: (n: string) => unknown;
+					Debug?: { VERSION?: string };
+					WWebJS?: unknown;
+					location: { href: string; pathname: string };
+					document: {
+						title: string;
+						body?: { innerText?: string } | null;
+						querySelector(sel: string): El | null;
+					};
+				};
+				const document = w.document;
+				const location = w.location;
+				const qrEl =
+					document.querySelector('[data-testid="link-device-qr-code"][data-ref]') ??
+					document.querySelector("canvas[aria-label]")?.closest("[data-ref]") ??
+					document.querySelector("div[data-ref]");
+				const onLogin = location.pathname.startsWith("/login") || Boolean(qrEl);
+				// Don't require() WAWebSocketModel on the login page: that page never defines it,
+				// and every require() attempt makes WhatsApp's module loader print a multi-KB
+				// error to the console (which we log in full), so polling it would flood the log.
+				let socketState = "(not queried: login page)";
+				if (!onLogin) {
+					socketState = "(no WAWebSocketModel)";
+					try {
+						const m = w.require?.("WAWebSocketModel") as { Socket?: { state?: string } } | null;
+						if (m?.Socket) socketState = String(m.Socket.state);
+					} catch (e) {
+						socketState = `(require threw: ${String((e as Error)?.message ?? e)})`;
+					}
+				}
+				return {
+					url: location.href,
+					title: document.title,
+					is_login_page: onLogin,
+					qr_ref: qrEl?.getAttribute("data-ref") ?? "",
+					debug_version: String(w.Debug?.VERSION ?? ""),
+					socket_state: socketState,
+					wwebjs_injected: typeof w.WWebJS !== "undefined",
+					body_text: document.body?.innerText ?? "",
+				};
+			})) as PageSnapshot;
+		} catch (err) {
+			this.diag?.("wa page snapshot failed", { error: errText(err) });
+			return null;
+		}
+	}
+
+	private async tick(): Promise<void> {
+		const page = this.currentPage();
+		if (!page) return;
+		this.hookPage(page);
+		const snap = await this.snapshot();
+		if (!snap) return;
+		if (snap.is_login_page) {
+			if (!this.wasOnLoginPage) {
+				this.diag?.("wa login page detected (device not linked)", snapFields(snap));
+			}
+			this.wasOnLoginPage = true;
+			if (snap.qr_ref && snap.qr_ref !== this.lastQrRef) {
+				this.lastQrRef = snap.qr_ref;
+				this.diag?.("wa login page qr", { qr: snap.qr_ref, url: snap.url });
+				this.emit("qr", snap.qr_ref);
+			}
+			return;
+		}
+		if (this.wasOnLoginPage) {
+			// Left the login page (QR scanned). The library's framenavigated handler normally
+			// re-injects and fires authenticated/ready. If it hasn't within 60s, inject by hand.
+			this.wasOnLoginPage = false;
+			this.lastQrRef = "";
+			this.diag?.("wa left login page", snapFields(snap));
+			if (this.loginLeftTimer) clearTimeout(this.loginLeftTimer);
+			this.loginLeftTimer = setTimeout(() => void this.injectIfStuck(), 60_000);
+		}
+	}
+
+	private async injectIfStuck(): Promise<void> {
+		this.loginLeftTimer = null;
+		if (this.authenticated) return;
+		const snap = await this.snapshot();
+		this.diag?.("wa post-login check", { authenticated: this.authenticated, ...snapFields(snap) });
+		if (!snap || snap.is_login_page || snap.wwebjs_injected) return;
+		this.diag?.("wa post-login: not authenticated 60s after leaving login page; forcing inject");
+		try {
+			await (this.client as unknown as { inject(): Promise<void> }).inject();
+			this.diag?.("wa forced inject resolved");
+		} catch (err) {
+			this.diag?.("wa forced inject failed", { error: errText(err) });
+		}
 	}
 
 	private toHandle(chat: unknown): ChatHandle {
@@ -528,11 +769,33 @@ export class RealWhatsAppClient implements WhatsAppClient {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-		await this.client.initialize();
+		this.wasOnLoginPage = false;
+		this.lastQrRef = "";
+		await this.initialize();
 		this.diag?.("wa reinitialize complete");
 	}
 
 	async destroy(): Promise<void> {
+		this.stopMonitor();
 		await this.client.destroy();
 	}
+}
+
+type PupPage = {
+	on(event: string, listener: (...args: unknown[]) => void): unknown;
+	evaluate: (fn: () => unknown) => Promise<unknown>;
+};
+
+function snapFields(snap: PageSnapshot | null): Record<string, string | boolean> {
+	if (!snap) return { page: "unavailable" };
+	return {
+		url: snap.url,
+		title: snap.title,
+		is_login_page: snap.is_login_page,
+		qr_ref: snap.qr_ref,
+		debug_version: snap.debug_version,
+		socket_state: snap.socket_state,
+		wwebjs_injected: snap.wwebjs_injected,
+		body_text: snap.body_text,
+	};
 }

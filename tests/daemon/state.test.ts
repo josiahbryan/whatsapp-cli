@@ -35,6 +35,18 @@ describe("StateMachine", () => {
 		expect(sm.current).toBe("ready");
 	});
 
+	test("ready → disconnected → qr_required (WhatsApp LOGOUT) → authenticating → ready", () => {
+		const sm = new StateMachine();
+		sm.transition("starting");
+		sm.transition("authenticating");
+		sm.transition("ready");
+		sm.transition("disconnected");
+		sm.transition("qr_required");
+		sm.transition("authenticating");
+		sm.transition("ready");
+		expect(sm.current).toBe("ready");
+	});
+
 	test("invalid transitions throw", () => {
 		const sm = new StateMachine();
 		expect(() => sm.transition("ready")).toThrow(/invalid transition/i);

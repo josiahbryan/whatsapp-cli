@@ -13,7 +13,7 @@ const ALLOWED: Record<DaemonState, DaemonState[]> = {
 	qr_required: ["authenticating", "failed"],
 	authenticating: ["ready", "qr_required", "failed"],
 	ready: ["disconnected", "stopped", "failed"],
-	disconnected: ["authenticating", "failed", "stopped"],
+	disconnected: ["authenticating", "qr_required", "failed", "stopped"],
 	failed: ["stopped"],
 };
 
